@@ -13,13 +13,18 @@
 //    car or under a roof none; more the faster you go, and they run down and
 //    aside with your own movement. Turning the camera leaves them be: no
 //    streaks.
+//  - Blood on the screen, when someone is shot or cut close to the camera:
+//    dark red drops, more the closer it is, that run down slowly and fade.
+//    Their own switch ([Blood]), apart from the rain's.
 //
 // Inspired by Rain Mods by TrushinVlad (updated by ArtemQa146); its own code.
 //
 // How: the game's call to CCoronas::RenderReflections (in RenderScene, just
 // after the roads) is taken to draw the puddles first; its call to
-// CHud::Draw (in Render2dStuff) to draw the drops under the HUD. Each goes
-// on to what was there before (the game's, or another plugin's).
+// CHud::Draw (in Render2dStuff) to draw the drops under the HUD; the call in
+// Fx_c::AddBlood that adds each blood particle, to see where blood is (as
+// RainFX loads, and again on the first frame in a game: InstallBlood). Each
+// goes on to what was there before (the game's, or another plugin's).
 
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
@@ -140,7 +145,7 @@ void Set(int state, uintptr_t value) { StateSet()(state, reinterpret_cast<void*>
 // ---- settings (RainFX.ini, next to the plugin)
 
 struct Settings {
-  bool puddles = true, ripples = true, drops = true;
+  bool puddles = true, ripples = true, drops = true, blood = true;
   int puddle_count = 60;
   float reflection = 0.6f;  // how much of the sky a puddle shows, 0..1
   float darken = 0.35f;     // how much darker the ground under one is, 0..1
@@ -169,6 +174,7 @@ void ReadSettings(HMODULE module) {
   g_set.drops = GetPrivateProfileIntA("Drops", "Enabled", 1, path) != 0;
   g_set.drop_amount = std::clamp(IniFloat(path, "Drops", "Amount", 1.0f), 0.0f, 4.0f);
   g_set.drop_size = std::clamp(IniFloat(path, "Drops", "Size", 1.0f), 0.25f, 3.0f);
+  g_set.blood = GetPrivateProfileIntA("Blood", "Enabled", 1, path) != 0;
   g_set.force_rain = std::clamp(IniFloat(path, "Test", "ForceRain", 0.0f), 0.0f, 1.0f);
 }
 
@@ -236,6 +242,20 @@ void DropPixel(float u, float v, float* c) {
   c[0] = cr, c[1] = cg, c[2] = cb, c[3] = a;
 }
 
+// A drop of blood: dark red, thick in the middle, a soft edge and a small
+// wet glint high on the near side.
+void BloodPixel(float u, float v, float* c) {
+  const float r = std::sqrt(u * u + v * v);
+  c[0] = 0.42f, c[1] = 0.02f, c[2] = 0.02f, c[3] = 0;
+  if (r >= 1.0f) return;
+  c[3] = 0.9f * (1 - Smooth(0.7f, 1.0f, r));
+  const float darker = Smooth(0.3f, 0.95f, r);  // the edge darker, as blood thins there
+  c[0] = 0.42f - 0.16f * darker;
+  const float gu = u + 0.35f, gv = v + 0.35f, gr = std::sqrt(gu * gu + gv * gv);
+  const float glint = 0.55f * (1 - Smooth(0.04f, 0.18f, gr));
+  c[0] += glint * (1 - c[0]), c[1] += glint * 0.6f, c[2] += glint * 0.6f;
+}
+
 // A puddle's outline, one of four in a 2×2 atlas: a soft-edged blob whose
 // radius wanders with the angle.
 void PuddlePixel(float u, float v, float* c) {
@@ -277,9 +297,11 @@ struct Drop {
   float x, y;  // screen, 0..1
   float size;  // pixels
   float age, life, slide_after, vx, vy;
+  bool blood;
 };
 
 RwRaster* g_drop_raster = nullptr;
+RwRaster* g_blood_raster = nullptr;
 RwRaster* g_puddle_raster = nullptr;
 RwRaster* g_ring_raster = nullptr;
 bool g_textures_tried = false;
@@ -296,6 +318,7 @@ void MakeTextures() {
   if (g_textures_tried) return;
   g_textures_tried = true;
   g_drop_raster = MakeRaster(64, 64, DropPixel);
+  g_blood_raster = MakeRaster(64, 64, BloodPixel);
   g_puddle_raster = MakeRaster(256, 256, PuddlePixel);
   g_ring_raster = MakeRaster(64, 64, RingPixel);
 }
@@ -613,27 +636,54 @@ void UpdateDrops(float dt, float rain) {
   }
 }
 
-void DrawDrops() {
-  if (!g_set.drops || g_drops.empty() || !g_drop_raster) return;
-  SavedStates saved;
-  Set(kZTest, 0);
-  Set(kZWrite, 0);
-  Set(kVertexAlpha, 1);
-  Set(kSrcBlend, kBlendSrcAlpha);
-  Set(kDestBlend, kBlendInvSrcAlpha);
-  Set(kFog, 0);
-  Set(kCull, 1);
-  Set(kTextureFilter, kFilterLinear);
-  Set(kTextureAddress, kAddressClamp);
-  Set(kAlphaTestFunction, 5);
-  Set(kAlphaTestRef, 2);
-  Set(kTextureRaster, reinterpret_cast<uintptr_t>(g_drop_raster));
-  const float w = float(g_screen_w), h = float(g_screen_h), z = NearScreenZ();
+// Blood at `at` (a particle of it, Fx_c::AddBlood: a spurt is several):
+// within 9 m of the camera (the player and what's around him, the camera
+// being a few metres behind), its share of drops, more the closer (a spurt
+// at 7 m some 3, at 2 m some 10); not behind the camera, in a cutscene,
+// paused or under water.
+float g_spawn_blood = 0;  // (the shares carried over: a particle's alone may be under one drop)
+void BloodAt(const V3& at) {
+  if (!g_set.blood || g_cutscene || g_code_pause || g_user_pause || g_underwater > 0.0f) return;
+  const V3 d = at - CameraPos();
+  const float dist = std::sqrt(Dot(d, d));
+  static bool told = false;  // (once: the log says blood reaches it)
+  if (!told) {
+    told = true;
+    char line[80];
+    std::snprintf(line, sizeof line, "RainFX: blood %.1f m from the camera\n", dist);
+    OutputDebugStringA(line);
+  }
+  if (dist > 9.0f || Dot(d, CameraForward()) < 0) return;
+  const float closeness = 1 - dist / 9.0f;
+  g_spawn_blood += closeness * 1.5f + Random() * 0.3f;
+  int blood = 0;
+  for (const Drop& x : g_drops) blood += x.blood;
+  const float h = float(std::max(g_screen_h, 1));
+  for (; g_spawn_blood >= 1.0f; g_spawn_blood -= 1.0f, blood++) {
+    if (blood >= 48) continue;
+    Drop b{};
+    b.blood = true;
+    b.x = Random();
+    b.y = Random() * 0.9f;
+    b.size = h * Between(0.01f, 0.026f + 0.012f * closeness);
+    b.life = Between(2.0f, 4.0f);
+    b.slide_after = Between(0.4f, 1.4f);  // they gather, then run
+    b.vy = Between(0.01f, 0.03f);
+    b.vx = 0;
+    g_drops.push_back(b);
+  }
+}
+
+// One kind of drop (the rain's or the blood's), with its texture.
+void DrawDropsOf(bool blood, RwRaster* raster, float w, float h, float z) {
+  if (!raster) return;
+  Set(kTextureRaster, reinterpret_cast<uintptr_t>(raster));
   std::vector<Im2DVertex> v;
   std::vector<uint16_t> idx;
   v.reserve(4 * g_drops.size());
   idx.reserve(6 * g_drops.size());
   for (const Drop& d : g_drops) {
+    if (d.blood != blood) continue;
     const float a = Smooth(0.0f, 0.12f, d.age) * (1 - Smooth(d.life - 0.6f, d.life, d.age));
     if (a <= 0.01f) continue;
     const float cx = d.x * w, cy = d.y * h, r = d.size * 0.5f;
@@ -648,6 +698,25 @@ void DrawDrops() {
     for (uint16_t k : {0, 1, 2, 0, 2, 3}) idx.push_back(uint16_t(base + k));
   }
   if (!v.empty()) Im2DIndexed()(kTriList, v.data(), int(v.size()), idx.data(), int(idx.size()));
+}
+
+void DrawDrops() {
+  if (g_drops.empty()) return;
+  SavedStates saved;
+  Set(kZTest, 0);
+  Set(kZWrite, 0);
+  Set(kVertexAlpha, 1);
+  Set(kSrcBlend, kBlendSrcAlpha);
+  Set(kDestBlend, kBlendInvSrcAlpha);
+  Set(kFog, 0);
+  Set(kCull, 1);
+  Set(kTextureFilter, kFilterLinear);
+  Set(kTextureAddress, kAddressClamp);
+  Set(kAlphaTestFunction, 5);
+  Set(kAlphaTestRef, 2);
+  const float w = float(g_screen_w), h = float(g_screen_h), z = NearScreenZ();
+  DrawDropsOf(false, g_drop_raster, w, h, z);
+  DrawDropsOf(true, g_blood_raster, w, h, z);
 }
 
 // ---- the frame
@@ -666,6 +735,10 @@ void Update() {
 
 void(__cdecl* g_reflections_next)() = nullptr;
 void(__cdecl* g_hud_next)() = nullptr;
+// FxSystem_c::AddParticle (a __thiscall: __fastcall with edx unused).
+using AddParticleFn = void*(__fastcall*)(void* self, void* edx, V3* at, V3* velocity, float a, void* mult, float b,
+                                         float brightness, float c, uint8_t d);
+AddParticleFn g_blood_next = nullptr;
 
 void __cdecl ReflectionsHook() {  // in RenderScene, after the roads
   MakeTextures();
@@ -673,17 +746,31 @@ void __cdecl ReflectionsHook() {  // in RenderScene, after the roads
   g_reflections_next();
 }
 
+void InstallBlood();
+
 void __cdecl HudHook() {  // in Render2dStuff, before the HUD
+  static bool blood_checked = false;
+  if (!blood_checked) {  // (the first frame in a game: every plugin is in by then)
+    blood_checked = true;
+    InstallBlood();
+  }
   MakeTextures();
   Update();
   DrawDrops();
   g_hud_next();
 }
 
+void* __fastcall BloodHook(void* self, void* edx, V3* at, V3* velocity, float a, void* mult, float b, float brightness,
+                           float c, uint8_t d) {  // in Fx_c::AddBlood: each blood particle
+  if (at) BloodAt(*at);
+  return g_blood_next(self, edx, at, velocity, a, mult, b, brightness, c, d);
+}
+
 // ---- hooking
 
 constexpr uintptr_t kReflectionsCall = 0x0053DFD8;  // RenderScene: CCoronas::RenderReflections
 constexpr uintptr_t kHudCall = 0x0053E4FF;          // Render2dStuff: CHud::Draw
+constexpr uintptr_t kBloodCall = 0x0049EC92;        // Fx_c::AddBlood: FxSystem_c::AddParticle (prt_blood)
 
 uintptr_t CallTarget(uintptr_t at) {
   const auto* p = reinterpret_cast<const uint8_t*>(at);
@@ -707,6 +794,18 @@ void Install() {
   g_hud_next = reinterpret_cast<void(__cdecl*)()>(hud);
   Redirect(kReflectionsCall, reinterpret_cast<void*>(&ReflectionsHook));
   Redirect(kHudCall, reinterpret_cast<void*>(&HudHook));
+  InstallBlood();
+}
+
+// The blood particle's call: taken as RainFX loads, and again on the first
+// frame in a game if another plugin took it since without going on to what
+// was there (SkyGfx's water drops call the game's own): RainFX then goes on
+// to that plugin's, whichever loaded first, and the call holds RainFX's own.
+void InstallBlood() {
+  const uintptr_t blood = CallTarget(kBloodCall);
+  if (!blood || blood == reinterpret_cast<uintptr_t>(&BloodHook)) return;
+  g_blood_next = reinterpret_cast<AddParticleFn>(blood);
+  Redirect(kBloodCall, reinterpret_cast<void*>(&BloodHook));
 }
 
 }  // namespace

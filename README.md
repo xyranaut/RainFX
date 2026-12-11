@@ -1,7 +1,8 @@
 # RainFX for SA
 
-Rain you can see, for SA (PC, 1.0 US): puddles that form as it rains, and
-drops on the screen that follow you, not the camera.
+Rain you can see, for SA (PC, 1.0 US): puddles that form as it rains,
+drops on the screen that follow you, not the camera, and blood on the screen
+when someone is hurt close to you.
 
 **Status: v0.x, being tried in the game.**
 
@@ -32,6 +33,11 @@ camera:
 They come faster the faster you go, and run down and aside with your own
 movement. Turning the camera leaves them where they are: no streaks.
 
+**Blood on the screen**, when someone is shot or cut within a few metres of
+the camera (you too): dark red drops, more the closer it is, that gather,
+run down slowly and fade after a few seconds. Never from behind the camera,
+in a cutscene or under water. It has its own switch, apart from the rain's.
+
 ## Settings
 
 `RainFX.ini`, next to the plugin:
@@ -46,13 +52,15 @@ movement. Turning the camera leaves them where they are: no streaks.
 | Drops | Enabled | Drops on the screen on or off | 1 |
 | Drops | Amount | How many, 1 as made (0 to 4) | 1.0 |
 | Drops | Size | How big, 1 as made (0.25 to 3) | 1.0 |
+| Blood | Enabled | Blood on the screen on or off | 1 |
 | Test | ForceRain | A rain strength (0 to 1) to try it in any weather | 0 |
 
 ## Installing
 
 Put `RainFX.asi` and `RainFX.ini` in the game's folder (or its `scripts`
 folder) with an ASI loader. Other plugins that draw drops on the screen (Rain
-Droplets and the like) are best left out: two sets of drops at once.
+Droplets, SkyGfx's water drops and the like) are best left out: two sets of
+drops at once.
 
 [MacAndreas](https://github.com/Mac-Andreas/app) builds it from this source
 and ships it.
